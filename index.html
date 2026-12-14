@@ -2048,6 +2048,77 @@
                 }
             ];
             
+            // ================================================================
+            // INVOICE ITEMS PERSISTENCE (for Invoice Number-based restoration)
+            // ================================================================
+            // Previously saved Items & Products data is stored in localStorage,
+            // keyed by a normalised Invoice Number. When an Invoice Number is
+            // entered that matches a saved record, its items are restored here.
+            const INVOICE_STORAGE_PREFIX = 'urbankutir_invoice_';
+
+            function getInvoiceStorageKey(invoiceNo) {
+                return INVOICE_STORAGE_PREFIX + String(invoiceNo || '').trim().toUpperCase();
+            }
+
+            function loadInvoiceItems(invoiceNo) {
+                const trimmed = String(invoiceNo || '').trim();
+                if (!trimmed) return null;
+                try {
+                    const raw = localStorage.getItem(getInvoiceStorageKey(trimmed));
+                    if (!raw) return null;
+                    const data = JSON.parse(raw);
+                    if (data && Array.isArray(data.items) && data.items.length > 0) {
+                        return data.items;
+                    }
+                } catch (e) {
+                    console.warn('Urban Kutir: could not load saved invoice items', e);
+                }
+                return null;
+            }
+
+            function saveInvoiceItems(invoiceNo, itemList) {
+                const trimmed = String(invoiceNo || '').trim();
+                if (!trimmed) return;
+                if (!Array.isArray(itemList) || itemList.length === 0) return;
+                // Only persist when there is actual content to store
+                const hasContent = itemList.some(it =>
+                    (it.name && String(it.name).trim() !== '') ||
+                    (Number(it.price) || 0) > 0 ||
+                    (Number(it.total) || 0) > 0
+                );
+                if (!hasContent) return;
+                try {
+                    const key = getInvoiceStorageKey(trimmed);
+                    let existing = {};
+                    const raw = localStorage.getItem(key);
+                    if (raw) {
+                        try { existing = JSON.parse(raw) || {}; } catch (e) { existing = {}; }
+                    }
+                    existing.invoiceNo = trimmed;
+                    existing.items = itemList.map(it => ({
+                        slNo: it.slNo,
+                        name: it.name || '',
+                        hsnCode: it.hsnCode || '',
+                        qty: it.qty,
+                        price: it.price,
+                        unit: it.unit || 'Pcs',
+                        total: it.total
+                    }));
+                    existing.savedAt = new Date().toISOString();
+                    localStorage.setItem(key, JSON.stringify(existing));
+                } catch (e) {
+                    console.warn('Urban Kutir: could not save invoice items', e);
+                }
+            }
+
+            // Tracks whether the invoice number field is currently being typed in
+            // so we don't save items against a partially-typed invoice number.
+            let isTypingInvoiceNo = false;
+            // Tracks which invoice number currently "owns" the items in the form,
+            // so we never accidentally save one invoice's items under another.
+            let itemsOwnerInvoiceNo = null;
+            // ================================================================
+            
             // Initialize DOM elements
             const itemsContainer = document.getElementById('itemsContainer');
             const previewItems = document.getElementById('previewItems');
@@ -2518,6 +2589,31 @@
                     deliveryTermsContainer.style.display = 'block';
                 } else {
                     deliveryTermsContainer.style.display = 'none';
+                }
+
+                // ================================================================
+                // Persist Items & Products against the current Invoice Number.
+                // Only saves when the invoice number is not being actively typed
+                // and when the current invoice matches the items' owner, so that
+                // items from one invoice can never be saved under another.
+                // ================================================================
+                if (!isTypingInvoiceNo) {
+                    const currentInvoiceNo = document.getElementById('invoiceNo').value.trim();
+                    if (currentInvoiceNo) {
+                        if (!itemsOwnerInvoiceNo) {
+                            const hasContent = items.some(it =>
+                                (it.name && it.name.trim() !== '') ||
+                                (Number(it.total) || 0) > 0
+                            );
+                            if (hasContent) {
+                                itemsOwnerInvoiceNo = currentInvoiceNo;
+                            }
+                        }
+                        if (itemsOwnerInvoiceNo &&
+                            itemsOwnerInvoiceNo.toUpperCase() === currentInvoiceNo.toUpperCase()) {
+                            saveInvoiceItems(currentInvoiceNo, items);
+                        }
+                    }
                 }
             }
             
@@ -3211,6 +3307,64 @@
             document.getElementById('deliveryTerms').addEventListener('input', updateInvoicePreview);
             document.getElementById('showPaymentTerms').addEventListener('change', updateInvoicePreview);
             document.getElementById('showDeliveryTerms').addEventListener('change', updateInvoicePreview);
+
+            // ================================================================
+            // INVOICE NUMBER-BASED ITEMS & PRODUCTS RESTORATION
+            // ================================================================
+            // When an Invoice Number is typed/entered that matches a previously
+            // saved invoice, its full Items & Products data is restored. The
+            // original order/structure is preserved, and everything remains
+            // editable through the existing item controls. Unknown invoice
+            // numbers are ignored (nothing is cleared or overwritten).
+            (function() {
+                const invoiceNoField = document.getElementById('invoiceNo');
+                if (!invoiceNoField) return;
+
+                invoiceNoField.addEventListener('focus', function() {
+                    isTypingInvoiceNo = true;
+                });
+
+                invoiceNoField.addEventListener('blur', function() {
+                    isTypingInvoiceNo = false;
+                });
+
+                invoiceNoField.addEventListener('input', function() {
+                    const value = this.value.trim();
+                    const normalizedValue = value.toUpperCase();
+
+                    // If the invoice number no longer matches the invoice that
+                    // owns the current items, drop ownership so items cannot be
+                    // accidentally saved under a different invoice.
+                    if (itemsOwnerInvoiceNo &&
+                        normalizedValue !== itemsOwnerInvoiceNo.toUpperCase()) {
+                        itemsOwnerInvoiceNo = null;
+                    }
+
+                    if (!value) return;
+
+                    const savedItems = loadInvoiceItems(value);
+                    if (savedItems && savedItems.length > 0) {
+                        // Restore the complete Items & Products data, preserving
+                        // order and every stored field. All fields stay editable.
+                        items = savedItems.map((it, idx) => ({
+                            slNo: idx + 1,
+                            name: it.name || '',
+                            hsnCode: it.hsnCode || '',
+                            qty: Number(it.qty) || 0,
+                            price: Number(it.price) || 0,
+                            unit: it.unit || 'Pcs',
+                            total: Number(it.total) || 0
+                        }));
+                        itemsOwnerInvoiceNo = value;
+                        renderItems();
+                        updateInvoicePreview();
+                    }
+                    // If no saved record exists for this invoice number, nothing
+                    // is restored and nothing is cleared — existing records are
+                    // left untouched.
+                });
+            })();
+            // ================================================================
             
             // Close modals when clicking outside
             document.addEventListener('click', (e) => {
